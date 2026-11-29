@@ -39,6 +39,8 @@ class RowRenderingTextView: NSTextView, NSLayoutManagerDelegate {
     private var cacheWidth: CGFloat = -1
     private var visibleKeys = Set<Int>()
     private var generation = 0
+    private var scrollY: CGFloat = 0
+    private var idleTrimTimer: Timer?
     // Visible rows are the minimum working set; only offscreen rows are evicted.
     let rowCacheBudgetBytes = (Int(ProcessInfo.processInfo.environment["TEXTLET_ROW_CACHE_MIB"] ?? "32") ?? 32).clamped(to: 0...128) * 1024 * 1024
     private(set) var rowCacheHits = 0
@@ -109,6 +111,7 @@ class RowRenderingTextView: NSTextView, NSLayoutManagerDelegate {
     deinit {
         observers.forEach(NotificationCenter.default.removeObserver)
         if let storageObserver { NotificationCenter.default.removeObserver(storageObserver) }
+        idleTrimTimer?.invalidate()
         if installed { pressure.cancel() }
     }
 
@@ -146,12 +149,45 @@ class RowRenderingTextView: NSTextView, NSLayoutManagerDelegate {
         renderedBitmapBytes = bytes
     }
 
+    private func viewportDidChange(_ clip: NSClipView) {
+        queueRender()
+        let y = clip.bounds.minY
+        guard y != scrollY else { return }
+        scrollY = y
+        let idleDelay: TimeInterval = 2
+        if let idleTrimTimer {
+            idleTrimTimer.fireDate = Date(timeIntervalSinceNow: idleDelay)
+        } else {
+            let timer = Timer(timeInterval: idleDelay, repeats: false) { [weak self] _ in
+                self?.trimIdleRows()
+            }
+            timer.tolerance = 0.2
+            idleTrimTimer = timer
+            RunLoop.main.add(timer, forMode: .common)
+        }
+    }
+
+    private func trimIdleRows() {
+        idleTrimTimer = nil
+        guard tiles.count > visibleKeys.count else { return }
+        // Keep the displayed rows and a small margin for short scroll reversals.
+        let nearby = visibleRect.insetBy(dx: 0, dy: -128)
+        for (key, tile) in tiles where !visibleKeys.contains(key) && !nearby.intersects(tile.frame) {
+            tile.layer.removeFromSuperlayer()
+            tiles.removeValue(forKey: key)
+        }
+        renderedBitmapBytes = tiles.values.reduce(0) { $0 + $1.bytes }
+    }
+
     private func installObservers() {
         observers.forEach(NotificationCenter.default.removeObserver); observers.removeAll()
         let center = NotificationCenter.default
         if let clip = enclosingScrollView?.contentView {
+            scrollY = clip.bounds.minY
             clip.postsBoundsChangedNotifications = true
-            observers.append(center.addObserver(forName: NSView.boundsDidChangeNotification, object: clip, queue: .main) { [weak self] _ in self?.queueRender() })
+            observers.append(center.addObserver(forName: NSView.boundsDidChangeNotification, object: clip, queue: .main) { [weak self, weak clip] _ in
+                if let clip { self?.viewportDidChange(clip) }
+            })
         }
         if let window {
             for name in [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification] {
@@ -336,6 +372,8 @@ class RowRenderingTextView: NSTextView, NSLayoutManagerDelegate {
         selectionLayer.fillColor = (window?.isKeyWindow == true ? Theme.selection : NSColor.unemphasizedSelectedTextBackgroundColor).cgColor
     }
     private func clearRows() {
+        idleTrimTimer?.invalidate()
+        idleTrimTimer = nil
         tiles.values.forEach { $0.layer.removeFromSuperlayer() }; tiles.removeAll()
         visibleKeys.removeAll()
         renderedBitmapBytes = 0; renderedGlyphRange = NSRange(location: 0, length: 0)

@@ -145,6 +145,9 @@ final class NoteTab: NSView {
     private static let savedImage = NSImage(systemSymbolName: "xmark", accessibilityDescription: "关闭文本")?
         .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 8, weight: .regular))
     private var displayedState: State?
+#if TEXTLET_TESTING
+    private(set) var stateUpdateCount = 0
+#endif
     let id: UUID
     var onSelect: (() -> Void)?
     var onClose: (() -> Void)?
@@ -204,6 +207,9 @@ final class NoteTab: NSView {
         toolTip = title
     }
     func updateState(for note: Note) {
+#if TEXTLET_TESTING
+        stateUpdateCount += 1
+#endif
         let next = State(title: note.displayName, path: note.record.file?.path, dirty: note.needsFileSave,
             missing: note.fileMissing, external: note.fileChangedExternally, log: note.isLog)
         guard displayedState != next else { return }
@@ -261,10 +267,14 @@ final class Textlet: NSObject, NSApplicationDelegate, NSTextViewDelegate, NSText
     var tabBar: TabBarView!
     var tabStack: NSStackView!
     var tabScroller: NSScrollView!
+    private var tabsByID: [UUID: NoteTab] = [:]
+    private var tabStructureChanged = true
     let status = NSTextField(labelWithString: "")
     let position = NSTextField(labelWithString: "")
     var store: SessionStore!
-    var notes: [Note] = []
+    var notes: [Note] = [] {
+        didSet { tabStructureChanged = true }
+    }
     var activeID: UUID!
     var switching = false
     var saveTimer: Timer?
@@ -335,6 +345,8 @@ final class Textlet: NSObject, NSApplicationDelegate, NSTextViewDelegate, NSText
         top.onNewNote = { [weak self] in self?.newNote() }
         top.translatesAutoresizingMaskIntoConstraints = false
         tabStack = NSStackView()
+        tabsByID.removeAll()
+        tabStructureChanged = true
         tabStack.orientation = .horizontal
         tabStack.spacing = 3
         tabStack.edgeInsets = NSEdgeInsets(top: 4, left: 8, bottom: 4, right: 8)
@@ -548,6 +560,7 @@ final class Textlet: NSObject, NSApplicationDelegate, NSTextViewDelegate, NSText
 
     func selectNote(_ id: UUID, saveCurrent: Bool = true) throws {
         guard let next = notes.first(where: { $0.record.id == id }) else { throw SessionError.invalid("标签不存在") }
+        let previous = notes.first { $0.record.id == activeID }
         tabBar?.reordering?.cancel()
         if saveCurrent {
             capturePosition()
@@ -568,7 +581,8 @@ final class Textlet: NSObject, NSApplicationDelegate, NSTextViewDelegate, NSText
             editor.performFindPanelAction(hideFind)
             logViewer.select(next)
             switching = false
-            renderTabs(); updateStatus()
+            updateTabSelection(from: previous, to: next)
+            updateStatus()
             return
         }
         logViewer.leave()
@@ -606,14 +620,28 @@ final class Textlet: NSObject, NSApplicationDelegate, NSTextViewDelegate, NSText
         scroller.reflectScrolledClipView(scroller.contentView)
         switching = false
         highlighter.reset(next.language)
-        renderTabs()
+        updateTabSelection(from: previous, to: next)
         updateStatus()
     }
 
+    private func updateTabSelection(from previous: Note?, to next: Note) {
+        guard !tabStructureChanged, let selected = tabsByID[next.record.id] else {
+            renderTabs()
+            return
+        }
+        if let previous, let oldTab = tabsByID[previous.record.id], oldTab !== selected {
+            watchFile(previous)
+            oldTab.updateState(for: previous)
+            oldTab.selected = false
+        }
+        watchFile(next)
+        selected.updateState(for: next)
+        selected.selected = true
+        tabStack.scrollToVisible(selected.frame)
+    }
+
     func renderTabs(scrollToSelection: Bool = true) {
-        let existing = Dictionary(uniqueKeysWithValues: tabStack.arrangedSubviews.compactMap {
-            ($0 as? NoteTab).map { ($0.id, $0) }
-        })
+        let existing = tabsByID
         let wanted = Set(notes.map { $0.record.id })
         if existing.count != wanted.count || existing.keys.contains(where: { !wanted.contains($0) }) {
             tabBar.reordering?.cancel()
@@ -621,6 +649,7 @@ final class Textlet: NSObject, NSApplicationDelegate, NSTextViewDelegate, NSText
         for (id, tab) in existing where !wanted.contains(id) {
             tabStack.removeArrangedSubview(tab)
             tab.removeFromSuperview()
+            tabsByID.removeValue(forKey: id)
         }
         for (index, note) in notes.enumerated() {
             let id = note.record.id
@@ -632,6 +661,7 @@ final class Textlet: NSObject, NSApplicationDelegate, NSTextViewDelegate, NSText
                     catch { self.showMessage("无法打开草稿", error.localizedDescription) }
                 }
                 tab.onClose = { [weak self] in self?.closeNote(id) }
+                tabsByID[id] = tab
             }
             tab.reordering = tabBar.reordering
             if tabStack.arrangedSubviews.firstIndex(of: tab) != index {
@@ -644,7 +674,8 @@ final class Textlet: NSObject, NSApplicationDelegate, NSTextViewDelegate, NSText
         }
         tabStack.layoutSubtreeIfNeeded()
         tabStack.setFrameSize(tabStack.fittingSize)
-        if scrollToSelection, let selected = tabStack.arrangedSubviews.compactMap({ $0 as? NoteTab }).first(where: \.selected) {
+        tabStructureChanged = false
+        if scrollToSelection, let activeID, let selected = tabsByID[activeID] {
             tabStack.scrollToVisible(selected.frame)
         }
     }

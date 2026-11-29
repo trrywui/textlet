@@ -249,5 +249,29 @@ func runSelectionRenderingTests(root: URL) throws {
     }
     print("COMMITTED_RENDERING \(String(decoding: try JSONSerialization.data(withJSONObject: committedDifferences, options: [.sortedKeys]), as: UTF8.self))")
     try expect(committed == committedFresh, "committing composition removes transient decoration from cached rows")
+
+    layout.ensureLayout(for: app.editor.textContainer!)
+    let clip = app.scroller.contentView
+    for y in [CGFloat(0), 480, 960, 1440] {
+        clip.scroll(to: NSPoint(x: 0, y: y))
+        app.scroller.reflectScrolledClipView(clip)
+        settle()
+    }
+    let cached = app.editor.cachedTileCount
+    let visible = try rows()
+    try expect(cached > app.editor.renderedTileCount, "scrolling keeps offscreen rows available")
+    let idleDeadline = Date(timeIntervalSinceNow: 3)
+    while app.editor.cachedTileCount == cached, Date() < idleDeadline {
+        RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.05))
+    }
+    try expect(app.editor.cachedTileCount < cached && app.editor.cachedTileCount > app.editor.renderedTileCount,
+        "stopping after a scroll releases distant rows and keeps nearby rows")
+    let afterTrim = try rows()
+    try expect(afterTrim == visible, "idle trimming preserves every visible row image")
+    clip.scroll(to: NSPoint(x: 0, y: clip.bounds.minY - 24))
+    app.scroller.reflectScrolledClipView(clip)
+    let beforeReverse = app.editor.rowRasterizations
+    settle()
+    try expect(app.editor.rowRasterizations == beforeReverse, "a short reversal can reuse the retained row images")
     print("All selection rendering tests passed.")
 }

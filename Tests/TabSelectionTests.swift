@@ -61,7 +61,8 @@ func runTabSelectionTests(root: URL) throws {
 
     let app = Textlet()
     app.store = try SessionStore(directory: root)
-    app.notes = notes
+    let moreNotes = (4...16).map { Note(name: "标签\($0)", text: "正文\($0)") }
+    app.notes = notes + moreNotes
     app.activeID = notes[1].record.id
     app.buildWindow()
     defer {
@@ -74,6 +75,8 @@ func runTabSelectionTests(root: URL) throws {
     let originalTabs = app.tabStack.arrangedSubviews.compactMap { $0 as? NoteTab }
     for index in [2, 0, 1, 2, 1] {
         let target = originalTabs.first { $0.id == notes[index].record.id }!
+        let previousID = app.activeID
+        let previousUpdates = originalTabs.map(\.stateUpdateCount)
         target.onSelect?()
         let currentTabs = app.tabStack.arrangedSubviews.compactMap { $0 as? NoteTab }
         try expect(app.activeID == target.id && app.editor.string == contents[index]
@@ -83,7 +86,19 @@ func runTabSelectionTests(root: URL) throws {
             "clicking \(notes[index].record.name) updates every tab title color")
         try expect(currentTabs.count == originalTabs.count && zip(currentTabs, originalTabs).allSatisfy { $0 === $1 },
             "switching to \(notes[index].record.name) reuses all tab controls")
+        try expect(originalTabs.indices.allSatisfy { index in
+            let tab = originalTabs[index]
+            let expectedUpdates = tab.id == previousID || tab.id == target.id ? 1 : 0
+            return tab.stateUpdateCount - previousUpdates[index] == expectedUpdates
+        }, "switching to \(notes[index].record.name) refreshes only the previous and selected tabs")
     }
+    try app.selectNote(notes[0].record.id)
+    let lastTab = originalTabs.last!
+    try expect(!app.tabStack.visibleRect.intersects(lastTab.frame), "the sixteenth tab starts outside the tab viewport")
+    app.previousNote()
+    try expect(lastTab.selected && app.activeID == lastTab.id && app.editor.string == moreNotes.last!.storage?.string
+        && app.tabStack.visibleRect.contains(lastTab.frame),
+        "wrapping from the first to the sixteenth tab selects its body and scrolls it fully into view")
     print("All tab selection tests passed.")
 }
 
